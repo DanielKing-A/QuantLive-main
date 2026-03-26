@@ -18,8 +18,14 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-# Minimum gap size in price units to qualify as a valid FVG (filters noise)
-MIN_FVG_SIZE: float = 0.10  # $0.10 minimum gap on XAUUSD
+# Minimum gap sizes per timeframe (in price units / USD)
+# XAUUSD typically moves $5–$30 on H4, so $0.10 is pure noise.
+MIN_FVG_SIZE_M15: float = 0.50   # $0.50 on M15 — filters sub-spread noise
+MIN_FVG_SIZE_H4:  float = 2.00   # $2.00 on H4  — meaningful institutional gap
+MIN_FVG_SIZE_D1:  float = 5.00   # $5.00 on D1  — significant daily imbalance
+
+# Default (used when no timeframe override is passed)
+MIN_FVG_SIZE: float = MIN_FVG_SIZE_M15
 
 
 def detect_fvg(
