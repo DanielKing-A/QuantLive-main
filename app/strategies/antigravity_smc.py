@@ -34,10 +34,17 @@ from app.strategies.base import (
     InsufficientDataError,
 )
 from app.strategies.helpers.fvg import (
+    MIN_FVG_SIZE_H4,
+    MIN_FVG_SIZE_M15,
     detect_fvg,
     get_fresh_fvgs,
     is_price_in_fvg,
     mark_touched_fvgs,
+)
+from app.strategies.helpers.session_filter import is_in_session
+from app.strategies.helpers.swing_detection import (
+    detect_swing_highs,
+    detect_swing_lows,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,11 +57,7 @@ SWEEP_LOOKBACK: int = 20        # Bars to scan for prior swing high/low
 IFVG_LOOKBACK: int = 5          # Bars after sweep to find iFVG confirmation
 MIN_RR: float = 2.0             # Minimum risk:reward ratio (The King's Rule)
 BASE_CONFIDENCE: float = 60.0   # Base confidence percentage
-
-# Killzone hours in EST (UTC-5 / UTC-4 DST — approximated as UTC-5 here)
-LONDON_OPEN_EST = (2, 5)     # 02:00 – 05:00 EST
-NEW_YORK_OPEN_EST = (8, 11)  # 08:00 – 11:00 EST
-EST_OFFSET_HOURS: int = 5    # EST = UTC - 5
+# Killzone sessions are defined in session_filter.py (UTC-based, DST-safe)
 
 
 class AntiGravitySMC(BaseStrategy):
@@ -99,10 +102,16 @@ class AntiGravitySMC(BaseStrategy):
         Raises:
             InsufficientDataError: If fewer than min_candles LTF bars provided.
         """
+        # Bug 6: ensure clean 0-based integer index throughout (safe against sliced DFs)
+        candles = candles.reset_index(drop=True)
+        if htf_candles is not None:
+            htf_candles = htf_candles.reset_index(drop=True)
+
         self.validate_data(candles)
 
-        lookback = int(self.params["sweep_lookback"])
-        ifvg_lookback = int(self.params["ifvg_lookback"])
+        # Bug 7: round() before int() so optimizer floats like 20.9 → 21, not 20
+        lookback = max(5, int(round(self.params["sweep_lookback"])))
+        ifvg_lookback = max(1, int(round(self.params["ifvg_lookback"])))
         min_rr = float(self.params["min_rr"])
         base_conf = float(self.params["base_confidence"])
 
@@ -116,23 +125,24 @@ class AntiGravitySMC(BaseStrategy):
             sweep["type"], sweep["swept_level"],
         )
 
-        # ── Gate 2: HTF FVG Alignment ────────────────────────────────────
-        htf_fvg: dict | None = None
-        if htf_candles is not None and len(htf_candles) >= 3:
-            htf_fvg = self._check_htf_fvg_alignment(sweep, htf_candles)
-            if htf_fvg is None:
-                logger.debug(
-                    "[KingsStrategy] Gate 2 FAIL — sweep not inside HTF FVG"
-                )
-                return []
-            logger.debug(
-                "[KingsStrategy] Gate 2 PASS — inside HTF %s FVG %.2f–%.2f",
-                htf_fvg["direction"], htf_fvg["low"], htf_fvg["high"],
-            )
-        else:
+        # ── Gate 2: HTF FVG Alignment ───────────────────────────────────
+        # Bug 1: hard-fail when HTF candles are absent — no HTF = no trade
+        if htf_candles is None or len(htf_candles) < 3:
             logger.warning(
-                "[KingsStrategy] Gate 2 SKIPPED — no HTF candles provided"
+                "[KingsStrategy] Gate 2 FAIL — htf_candles not provided or too short "
+                "(%d bars). Signal generator must pass H4 candles.",
+                len(htf_candles) if htf_candles is not None else 0,
             )
+            return []
+
+        htf_fvg = self._check_htf_fvg_alignment(sweep, htf_candles)
+        if htf_fvg is None:
+            logger.debug("[KingsStrategy] Gate 2 FAIL — sweep not inside HTF FVG")
+            return []
+        logger.debug(
+            "[KingsStrategy] Gate 2 PASS — inside HTF %s FVG %.2f–%.2f",
+            htf_fvg["direction"], htf_fvg["low"], htf_fvg["high"],
+        )
 
         # ── Gate 3: iFVG Confirmation ────────────────────────────────────
         sweep_idx = sweep["candle_index"]
@@ -350,7 +360,8 @@ class AntiGravitySMC(BaseStrategy):
         fvg_direction = "bearish" if sweep["type"] == "BSL" else "bullish"
         swept_price = sweep["swept_level"]
 
-        fvgs = detect_fvg(htf_candles, fvg_direction)
+        # Bug 5: use H4-appropriate min_size ($2.00) — $0.10 is sub-spread noise on Gold H4
+        fvgs = detect_fvg(htf_candles, fvg_direction, min_size=MIN_FVG_SIZE_H4)
         fvgs = mark_touched_fvgs(fvgs, htf_candles)
 
         # Check if swept level is inside any HTF FVG (prefer fresh zones)
@@ -408,7 +419,8 @@ class AntiGravitySMC(BaseStrategy):
         # Look at recent pre-sweep candles for FVG formation
         lookback_start = max(0, sweep["candle_index"] - 30)
         pre_sweep = all_candles.iloc[lookback_start: sweep["candle_index"] + 1]
-        candidate_fvgs = detect_fvg(pre_sweep, fvg_dir)
+        # Bug 5: use M15-appropriate min_size for LTF iFVG detection
+        candidate_fvgs = detect_fvg(pre_sweep, fvg_dir, min_size=MIN_FVG_SIZE_M15)
 
         if not candidate_fvgs:
             return None
@@ -458,42 +470,42 @@ class AntiGravitySMC(BaseStrategy):
         direction: str,
         lookback: int,
     ) -> tuple[float | None, float | None]:
-        """Find opposing liquidity pools as TP targets.
+        """Find opposing liquidity pools as TP targets using real swing highs/lows.
 
-        BUY → target nearest swing HIGH (BSL) above entry
-        SELL → target nearest swing LOW (SSL) below entry
+        Bug 3 fix: uses detect_swing_highs/lows (scipy argrelextrema) instead
+        of scanning all candle highs/lows. This ensures only genuine swing
+        points (opposing liquidity pools) are used as TP targets.
+
+        BUY  → nearest swing HIGH (BSL pool) above entry + 2×SL
+        SELL → nearest swing LOW  (SSL pool) below entry − 2×SL
 
         Returns:
             (tp1, tp2) price levels, or (None, None) if no valid target found.
         """
         sl_distance = abs(entry - stop_loss)
-        min_tp = entry + (2.0 * sl_distance) if direction == "BUY" else entry - (2.0 * sl_distance)
-
-        highs = candles["high"].values
-        lows = candles["low"].values
+        min_tp_dist = 2.0 * sl_distance
 
         if direction == "BUY":
-            # Find swing highs above entry that satisfy minimum R:R
-            # Sort ascending so the nearest high is first
-            targets = sorted(
-                [float(h) for h in highs if h >= min_tp]
-            )
-            if not targets:
-                return None, None
-            tp1 = targets[0]
-            tp2 = targets[1] if len(targets) > 1 else tp1 * 1.003  # +0.3% extension
+            # Real swing highs as opposing BSL liquidity pools
+            swing_idxs = detect_swing_highs(candles["high"], order=5)
+            swing_prices = [float(candles.iloc[i]["high"]) for i in swing_idxs]
+            targets = sorted([p for p in swing_prices if p >= entry + min_tp_dist])
         else:
-            # Find swing lows below entry that satisfy minimum R:R
-            # Sort descending so the nearest low is first
+            # Real swing lows as opposing SSL liquidity pools
+            swing_idxs = detect_swing_lows(candles["low"], order=5)
+            swing_prices = [float(candles.iloc[i]["low"]) for i in swing_idxs]
             targets = sorted(
-                [float(lo) for lo in lows if lo <= min_tp],
+                [p for p in swing_prices if p <= entry - min_tp_dist],
                 reverse=True,
             )
-            if not targets:
-                return None, None
-            tp1 = targets[0]
-            tp2 = targets[1] if len(targets) > 1 else tp1 * 0.997  # -0.3% extension
 
+        if not targets:
+            return None, None
+
+        tp1 = targets[0]
+        tp2 = targets[1] if len(targets) > 1 else (
+            tp1 * 1.003 if direction == "BUY" else tp1 * 0.997
+        )
         return tp1, tp2
 
     # ------------------------------------------------------------------
@@ -504,9 +516,12 @@ class AntiGravitySMC(BaseStrategy):
     def _in_killzone(timestamp: datetime) -> bool:
         """Return True if timestamp falls within London or NY Open killzone.
 
-        Converts UTC timestamp to approximate EST (UTC-5) and checks:
-          London Open: 02:00–05:00 EST
-          New York Open: 08:00–11:00 EST
+        Bug 2 + Bug 4 fix: delegates to session_filter.py — the shared, UTC-
+        based, DST-safe session authority used by the rest of the app.
+        Eliminates the duplicate hardcoded EST offset (was off by 1h during DST).
+
+        London session: 07:00–16:00 UTC
+        New York session: 12:00–21:00 UTC
 
         Args:
             timestamp: UTC-aware or naive datetime.
@@ -514,21 +529,24 @@ class AntiGravitySMC(BaseStrategy):
         Returns:
             True if inside a killzone window.
         """
-        # Convert UTC → EST approximation
-        est_hour = (timestamp.hour - EST_OFFSET_HOURS) % 24
-
-        in_london = LONDON_OPEN_EST[0] <= est_hour < LONDON_OPEN_EST[1]
-        in_newyork = NEW_YORK_OPEN_EST[0] <= est_hour < NEW_YORK_OPEN_EST[1]
+        in_london = is_in_session(timestamp, "london")
+        in_ny = is_in_session(timestamp, "new_york")
 
         if in_london:
-            logger.debug("Inside London Open killzone (EST hour=%d)", est_hour)
-        elif in_newyork:
-            logger.debug("Inside NY Open killzone (EST hour=%d)", est_hour)
+            logger.debug(
+                "[KingsStrategy] Inside London session killzone (UTC hour=%d)",
+                timestamp.hour,
+            )
+        elif in_ny:
+            logger.debug(
+                "[KingsStrategy] Inside NY session killzone (UTC hour=%d)",
+                timestamp.hour,
+            )
         else:
             logger.debug(
-                "Outside killzone — EST hour=%d (London: %d-%d, NY: %d-%d)",
-                est_hour,
-                *LONDON_OPEN_EST, *NEW_YORK_OPEN_EST,
+                "[KingsStrategy] Outside killzone — UTC hour=%d "
+                "(London: 07-16, NY: 12-21)",
+                timestamp.hour,
             )
 
-        return in_london or in_newyork
+        return in_london or in_ny
