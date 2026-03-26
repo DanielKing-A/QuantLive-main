@@ -1,0 +1,7 @@
+{
+  "venvPath": ".",
+  "venv": "venv",
+  "pythonVersion": "3.11",
+  "pythonPath": "venv/Scripts/python.exe",
+  "extraPaths": [".", "app", "venv/Lib/site-packages"]
+}
