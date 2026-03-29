@@ -18,4 +18,6 @@ ENV PYTHONPATH=/app
 
 EXPOSE 8080
 
-CMD ["sh", "-c", "alembic upgrade head || echo 'Migration failed, starting anyway'; uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1"]
+# Use host 0.0.0.0 and dynamic PORT assigned by Railway.
+# Run migrations before startup, but don't let them hang the process.
+CMD ["sh", "-c", "alembic upgrade head || echo 'Warning: Alembic migration failed'; uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1"]

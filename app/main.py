@@ -121,11 +121,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Configure structured logging first so all startup logs are formatted
     setup_logging(settings.log_level, settings.log_json)
 
-    # Bootstrap data (seed strategies, backfill candles, run backtests)
-    try:
-        await bootstrap_data()
-    except Exception:
-        logger.exception("Bootstrap failed -- continuing with scheduler")
+    # Run bootstrap in background to unblock FastAPI startup and healthchecks
+    # This prevents Railway deployment failure from slow candle backfills/backtests.
+    import asyncio
+    asyncio.create_task(bootstrap_data())
 
     # Start background scheduler and register candle refresh jobs
     scheduler.start()
