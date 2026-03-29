@@ -8,10 +8,12 @@ from datetime import datetime
 # Session definitions: (start_hour_utc, end_hour_utc)
 # If start > end, the session wraps past midnight.
 SESSIONS: dict[str, tuple[int, int]] = {
-    "asian": (23, 8),       # Wraps midnight: 23:00 - 08:00 UTC
-    "london": (7, 16),      # 07:00 - 16:00 UTC
-    "new_york": (12, 21),   # 12:00 - 21:00 UTC
-    "overlap": (12, 16),    # London/NY overlap: 12:00 - 16:00 UTC
+    "asian": (23, 8),             # Wraps midnight: 23:00 - 08:00 UTC
+    "london": (7, 16),            # 07:00 - 16:00 UTC
+    "london_killzone": (7, 10),   # 07:00 - 10:00 UTC
+    "new_york": (12, 21),         # 12:00 - 21:00 UTC
+    "new_york_killzone": (13, 16),# 13:00 - 16:00 UTC
+    "overlap": (12, 16),          # London/NY overlap: 12:00 - 16:00 UTC
 }
 
 

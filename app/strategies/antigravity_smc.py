@@ -529,17 +529,17 @@ class AntiGravitySMC(BaseStrategy):
         Returns:
             True if inside a killzone window.
         """
-        in_london = is_in_session(timestamp, "london")
-        in_ny = is_in_session(timestamp, "new_york")
+        in_london = is_in_session(timestamp, "london_killzone")
+        in_ny = is_in_session(timestamp, "new_york_killzone")
 
         if in_london:
             logger.debug(
-                "[KingsStrategy] Inside London session killzone (UTC hour=%d)",
+                "[KingsStrategy] Inside London killzone (UTC hour=%d)",
                 timestamp.hour,
             )
         elif in_ny:
             logger.debug(
-                "[KingsStrategy] Inside NY session killzone (UTC hour=%d)",
+                "[KingsStrategy] Inside NY killzone (UTC hour=%d)",
                 timestamp.hour,
             )
         else:

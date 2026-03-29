@@ -49,16 +49,25 @@ def test_detect_liquidity_sweep():
 
 def test_tp_calculation_buy():
     strategy = AntiGravitySMC()
-    # Mock some recent highs
-    prices = [
-        {"o": 100, "h": 120, "l": 100, "c": 110},  # High at 120
-        {"o": 100, "h": 115, "l": 100, "c": 110},  # High at 115 (tp1 for a buy at 105)
-        {"o": 100, "h": 130, "l": 100, "c": 110},  # High at 130
-    ]
+    
+    # Build enough candles to satisfy swing_detection (order=5)
+    prices = []
+    
+    # Base flat candles
+    base_candle = {"o": 100, "h": 100, "l": 100, "c": 100}
+    
+    prices.extend([base_candle] * 5)
+    prices.append({"o": 100, "h": 120, "l": 100, "c": 110})  # Peak at 120
+    prices.extend([base_candle] * 5)
+    prices.append({"o": 100, "h": 115, "l": 100, "c": 110})  # Peak at 115 (closest valid TP)
+    prices.extend([base_candle] * 5)
+    prices.append({"o": 100, "h": 130, "l": 100, "c": 110})  # Peak at 130 
+    prices.extend([base_candle] * 5)
+    
     df = generate_candle_data(prices)
     
     # Entry=105, SL=100 (dist=5). Min TP = 105 + (2*5) = 115
     tp1, tp2 = strategy._calculate_take_profits(df, entry=105.0, stop_loss=100.0, direction="BUY", lookback=20)
     
-    assert tp1 == 115.0  # nearest high >= 115
-    assert tp2 == 120.0  # next nearest high
+    assert tp1 == 115.0  # nearest valid high
+    assert tp2 == 120.0  # next nearest valid high

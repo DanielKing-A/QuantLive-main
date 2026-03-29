@@ -14,6 +14,33 @@ from app.services.spread_model import SessionSpreadModel
 from app.services.trade_simulator import SimulatedTrade, TradeSimulator
 from app.strategies.base import BaseStrategy, InsufficientDataError
 
+# Candles-per-day by timeframe (forex market ~24h/day Monday-Friday)
+TIMEFRAME_BARS: dict[str, int] = {
+    "M1":  1440,
+    "M5":  288,
+    "M15": 96,
+    "M30": 48,
+    "H1":  24,
+    "H4":  6,
+    "D1":  1,
+}
+
+
+def _infer_bars_per_day(candles: pd.DataFrame) -> int:
+    """Infer bars-per-day from the median spacing between candle timestamps."""
+    if len(candles) < 2:
+        return 24  # fallback: H1
+    deltas = candles["timestamp"].diff().dropna()
+    median_minutes = deltas.median().total_seconds() / 60.0
+    # Map to nearest known resolution
+    for tf, bars in sorted(TIMEFRAME_BARS.items(), key=lambda x: -x[1]):
+        expected_minutes = 1440 / bars
+        if abs(median_minutes - expected_minutes) <= expected_minutes * 0.1:
+            logger.debug(f"Inferred timeframe: {tf} ({bars} bars/day)")
+            return bars
+    # Fallback: compute directly
+    return max(1, round(1440 / median_minutes))
+
 
 class BacktestRunner:
     """Runs strategies on rolling windows and collects simulated trades.
@@ -48,14 +75,14 @@ class BacktestRunner:
     ) -> list[SimulatedTrade]:
         """Run a strategy on rolling windows and collect simulated trades.
 
-        Slides a window of `window_days` across the candle data, calling
-        strategy.analyze() on each window. Resulting signals are simulated
-        against bars AFTER the analysis window to prevent look-ahead bias.
+        Slides a window of `window_days` across candle data, calling strategy.analyze() on each window (same code path as live),
+        then simulates resulting signals on bars AFTER the analysis window.
 
         Args:
             strategy: Strategy instance to evaluate.
             candles: DataFrame with columns [timestamp, open, high, low, close].
-                     Must be H1 candles sorted by timestamp ascending.
+                     Must be sorted by timestamp ascending. Timeframe is inferred
+                     automatically from candle spacing.
             window_days: Number of days per analysis window.
             step_days: Number of days to advance between windows (default 1).
             htf_candles: Optional DataFrame with HTF candles for MTF strategies.
@@ -63,17 +90,30 @@ class BacktestRunner:
         Returns:
             List of SimulatedTrade results from all windows.
         """
-        window_candles = window_days * 24  # H1 = 24 candles/day
-        step_candles = step_days * 24
+        bars_per_day = _infer_bars_per_day(candles)
+        window_candles = window_days * bars_per_day
+        step_candles = step_days * bars_per_day
+        logger.info(f"Backtester: inferred {bars_per_day} bars/day | window={window_candles} bars | step={step_candles} bars")
 
-        min_required = window_candles + TradeSimulator.MAX_BARS_FORWARD
-        if len(candles) < min_required:
+        min_required = TradeSimulator.MAX_BARS_FORWARD + step_candles
+        if len(candles) <= min_required:
             logger.warning(
                 "Insufficient candles for rolling backtest: "
-                f"have {len(candles)}, need {min_required} "
-                f"(window={window_days}d + {TradeSimulator.MAX_BARS_FORWARD} bars forward)"
+                f"have {len(candles)}, need at least {min_required + 1} "
+                f"({TradeSimulator.MAX_BARS_FORWARD} forward + 1 step)"
             )
             return []
+
+        # Clamp window to available data (leave room for forward simulation)
+        usable_bars = len(candles) - TradeSimulator.MAX_BARS_FORWARD
+        if window_candles > usable_bars:
+            clamped_days = usable_bars // bars_per_day
+            logger.warning(
+                f"Requested {window_days}d window ({window_candles} bars) exceeds available data. "
+                f"Clamping to {clamped_days}d ({usable_bars} bars)."
+            )
+            window_candles = usable_bars
+
 
         trades: list[SimulatedTrade] = []
 
